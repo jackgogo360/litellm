@@ -93,7 +93,7 @@ class RegistryReadThrough:
         self._window_started_at = float("-inf")
         self._window_resyncs = 0
 
-    def _consume_resync_budget(self, key: str) -> bool:
+    def _resync_budget_left(self, key: str) -> bool:
         now: Final = time.monotonic()
         if now - self._window_started_at >= self._resync_window_seconds:
             self._window_started_at = now
@@ -106,16 +106,23 @@ class RegistryReadThrough:
                 self._resync_window_seconds,
             )
             return False
+        return True
+
+    def _consume_resync_budget(self, key: str) -> bool:
+        if not self._resync_budget_left(key):
+            return False
         self._window_resyncs += 1
         return True
 
-    def _needs_a_resync(self, key: str) -> bool | None:
-        """Under the lock: None to resync, or the result when no resync is needed or the budget is spent."""
+    def _needs_a_resync(self, key: str, *, spend: bool = True) -> bool | None:
+        """Under the lock: None to resync, or the result when no resync is needed or the budget is spent. With `spend`
+        False it checks the budget without spending it."""
         if self._recent_misses.get_cache(key) is not None:
             return False
         if self._is_loaded(key):
             return True
-        return None if self._consume_resync_budget(key) else False
+        budget_left: Final = self._consume_resync_budget(key) if spend else self._resync_budget_left(key)
+        return None if budget_left else False
 
     async def _found(self, key: str, resync: Awaitable[bool]) -> bool:
         try:
@@ -139,7 +146,8 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
     """With a secret manager set, a model whose rows name stored credentials waits for their secrets outside the lock
     every model read-through shares, holding a lock of its own, then is looked up again and installed under the shared
     lock, also when another load installed it meanwhile with a credential still holding a reference those reads gave a
-    secret for. Other models resync as RegistryReadThrough does, waiting on no secret."""
+    secret for. It spends a unit of the resync budget only when no other load installed it meanwhile. Other models
+    resync as RegistryReadThrough does, waiting on no secret."""
 
     __slots__ = ("_model_locks",)
 
@@ -152,18 +160,26 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
             return False
         async with self._model_locks.setdefault(key, asyncio.Lock()):
             async with self._lock:
-                settled: Final = self._needs_a_resync(key)
+                settled: Final = self._needs_a_resync(key, spend=False)
                 if settled is not None:
                     return settled
                 credentials: Final = await _credentials_to_read_first(key)
                 if not credentials:
-                    async with _loading_with(None):
-                        return await self._found(key, self._resync(key))
+                    return await self._installed(key, None, spend=True)
             read_first: Final = await _read_first(key, credentials)
-            async with self._lock, _loading_with(read_first):
-                if self._is_loaded(key) and not _misses_a_secret_read(credentials, read_first):
+            async with self._lock:
+                loaded: Final = self._is_loaded(key)
+                if loaded and not _misses_a_secret_read(credentials, read_first):
                     return True
-                return await self._found(key, self._resync(key))
+                return await self._installed(key, read_first, spend=not loaded)
+
+    async def _installed(self, key: str, read_first: "SecretsRead | None", *, spend: bool) -> bool:
+        """Under the shared lock: resyncs `key` inside loading_with(read_first), first spending a unit of the resync
+        budget when `spend`."""
+        if spend and not self._consume_resync_budget(key):
+            return False
+        async with _loading_with(read_first):
+            return await self._found(key, self._resync(key))
 
 
 class ThrottledTableReload:

@@ -2088,17 +2088,19 @@ async def test_a_model_another_load_installed_during_its_read_through_wait_takes
     found: Final = await asyncio.wait_for(waiting, timeout=10)
     served: Final = CredentialAccessor.get_credential_values("slow-cred")
 
-    assert (found, served.get("api_key")) == (True, key_served_after_the_wait)
+    assert (found, served.get("api_key"), read_through._window_resyncs) == (True, key_served_after_the_wait, 0)
 
 
 @pytest.mark.asyncio
-async def test_credential_model_read_throughs_that_need_every_model_reloaded_reload_once(
+async def test_credential_model_read_throughs_that_need_every_model_reloaded_reload_once_on_one_unit_of_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import litellm.proxy.proxy_server as proxy_server
     from litellm.proxy.common_utils import registry_read_through
 
-    names: Final = ("first-model", "second-model")
+    names: Final = tuple(
+        f"credential-model-{n}" for n in range(registry_read_through.READ_THROUGH_MAX_RESYNCS_PER_WINDOW + 10)
+    )
     _model_read_through_rig(
         monkeypatch,
         {name: ({"model": "openai/gpt-4o", "litellm_credential_name": "slow-cred"},) for name in names},
@@ -2119,7 +2121,32 @@ async def test_credential_model_read_throughs_that_need_every_model_reloaded_rel
 
     found: Final = await asyncio.wait_for(asyncio.gather(*(read_through.attempt(name) for name in names)), timeout=10)
 
-    assert (found, reloads) == ([True, True], ["every model"])
+    assert (found, reloads, read_through._window_resyncs) == ([True] * len(names), ["every model"], 1)
+
+
+@pytest.mark.asyncio
+async def test_model_read_throughs_that_install_their_model_spend_the_resync_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_utils import registry_read_through
+
+    _model_read_through_rig(
+        monkeypatch,
+        {
+            "first-own-key-model": ({"model": "openai/gpt-4o"},),
+            "second-own-key-model": ({"model": "openai/gpt-4o"},),
+            "credential-model": ({"model": "openai/gpt-4o", "litellm_credential_name": "slow-cred"},),
+        },
+        lambda reference: "the secret",
+    )
+    read_through: Final = registry_read_through.model_registry_read_through
+    monkeypatch.setattr(read_through, "_max_resyncs_per_window", 1)
+
+    found: Final = [
+        await read_through.attempt(name) for name in ("first-own-key-model", "second-own-key-model", "credential-model")
+    ]
+
+    assert found == [True, False, False]
 
 
 @pytest.mark.asyncio
@@ -2140,7 +2167,7 @@ async def test_model_read_throughs_spend_no_resync_budget_while_a_load_runs(monk
         spent_during_the_load: Final = read_through._window_resyncs
     found: Final = await asyncio.wait_for(asyncio.gather(*attempts), timeout=10)
 
-    assert (spent_during_the_load, found) == (1, [True] * 3)
+    assert (spent_during_the_load, found) == (0, [True] * 3)
 
 
 @pytest.mark.asyncio
