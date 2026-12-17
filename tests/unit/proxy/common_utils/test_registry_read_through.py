@@ -1847,7 +1847,7 @@ def _fresh_model_read_through(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(proxy_server, "DB_RECONCILE_LOCK", asyncio.Lock())
     monkeypatch.setattr(model_registry_read_through, "_lock", asyncio.Lock())
     monkeypatch.setattr(model_registry_read_through, "_model_locks", weakref.WeakValueDictionary())
-    monkeypatch.setattr(model_registry_read_through, "_budget_held_for_reads", frozenset())
+    monkeypatch.setattr(model_registry_read_through, "_units_held_for_reads", 0)
     monkeypatch.setattr(model_registry_read_through, "_recent_misses", InMemoryCache(max_size_in_memory=1000))
     monkeypatch.setattr(model_registry_read_through, "_is_loaded", nothing_loaded)
     monkeypatch.setattr(model_registry_read_through, "_window_started_at", float("-inf"))
@@ -2282,12 +2282,41 @@ async def test_a_credential_model_keeps_the_resync_budget_it_found_on_arrival_wh
 
     found: Final = await asyncio.wait_for(asyncio.gather(waiting, found_once_spent), timeout=10)
 
-    assert (found_with_budget_left, found, unknown_names[-1] in looked_up, read_through._budget_held_for_reads) == (
-        [False, False],
-        [True, False],
-        False,
-        frozenset(),
+    assert (
+        found_with_budget_left,
+        found,
+        unknown_names[-1] in looked_up,
+        read_through._units_held_for_reads,
+        read_through._window_resyncs,
+    ) == ([False, False], [True, False], False, 0, 3)
+
+
+@pytest.mark.asyncio
+async def test_a_credential_model_that_finds_the_budget_held_for_secret_reads_during_a_load_waits_for_the_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.proxy.common_utils import registry_read_through
+
+    names: Final = ("credential-model-0", "credential-model-1")
+    _model_read_through_rig(
+        monkeypatch,
+        {name: ({"model": "openai/gpt-4o", "litellm_credential_name": "slow-cred"},) for name in names},
+        lambda reference: "the secret",
     )
+    load_lock: Final = _LockSignallingAWaiter()
+    monkeypatch.setattr(proxy_server, "DB_RECONCILE_LOCK", load_lock)
+    read_through: Final = registry_read_through.model_registry_read_through
+    monkeypatch.setattr(read_through, "_max_resyncs_per_window", 1)
+    loaded: Final[set[str]] = set()
+    monkeypatch.setattr(read_through, "_is_loaded", lambda name: name in loaded)
+    async with load_lock:
+        attempts: Final = tuple(asyncio.ensure_future(read_through.attempt(name)) for name in names)
+        await asyncio.wait_for(load_lock.waited_on.wait(), timeout=10)
+        loaded.update(names)
+    found: Final = await asyncio.wait_for(asyncio.gather(*attempts), timeout=10)
+
+    assert found == [True, True]
 
 
 @pytest.mark.asyncio
