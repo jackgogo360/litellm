@@ -2450,21 +2450,17 @@ async def test_with_a_router_a_model_that_finds_the_budget_spent_during_a_load_i
     assert (own_key_found, waited_on_the_load, found) == (False, False, True)
 
 
-def _signal_a_spent_budget_wait(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
-    from litellm.proxy.common_utils import registry_read_through
+class _LockSignallingReleases(asyncio.Lock):
+    def __init__(self, releases: int) -> None:
+        super().__init__()
+        self.releases_left_to_signal = releases
+        self.released = asyncio.Event()
 
-    reached: Final = asyncio.Event()
-    read_through_class: Final = registry_read_through._ModelRegistryReadThrough
-    spent_budget_wait: Final = read_through_class._spent_budget_wait
-
-    def signalling_spent_budget_wait(self: "registry_read_through._ModelRegistryReadThrough") -> object:
-        wait: Final = spent_budget_wait(self)
-        if wait is not None:
-            reached.set()
-        return wait
-
-    monkeypatch.setattr(read_through_class, "_spent_budget_wait", signalling_spent_budget_wait)
-    return reached
+    def release(self) -> None:
+        super().release()
+        self.releases_left_to_signal -= 1
+        if self.releases_left_to_signal <= 0:
+            self.released.set()
 
 
 @pytest.mark.asyncio
@@ -2538,14 +2534,16 @@ async def test_with_a_router_a_name_that_waits_at_a_spent_budget_for_a_load_wait
     monkeypatch.setattr(read_through, "_max_resyncs_per_window", 1)
     clock: Final = FakeClock()
     monkeypatch.setattr(registry_read_through, "time", SimpleNamespace(monotonic=clock))
-    reached_the_wait: Final = _signal_a_spent_budget_wait(monkeypatch)
+    shared_lock: Final = _LockSignallingReleases(releases=2)
+    monkeypatch.setattr(read_through, "_lock", shared_lock)
     try:
         async with load_lock:
             waiting: Final = asyncio.ensure_future(read_through.attempt("credential-model"))
             assert await asyncio.to_thread(reading.wait, 10)
             clock.advance(read_through._resync_window_seconds - 0.5)
             unknown: Final = asyncio.ensure_future(read_through.attempt("no-such-model"))
-            await asyncio.wait_for(reached_the_wait.wait(), timeout=10)
+            await asyncio.wait_for(shared_lock.released.wait(), timeout=10)
+            unknown_waited: Final = not unknown.done()
             clock.advance(1.0)
             unknown_found: Final = await asyncio.wait_for(unknown, timeout=5)
             still_waiting: Final = not waiting.done()
@@ -2553,7 +2551,7 @@ async def test_with_a_router_a_name_that_waits_at_a_spent_budget_for_a_load_wait
         answer.set()
     found: Final = await asyncio.wait_for(waiting, timeout=10)
 
-    assert (unknown_found, still_waiting, found) == (False, True, True)
+    assert (unknown_waited, unknown_found, still_waiting, found) == (True, False, True, True)
 
 
 @pytest.mark.asyncio
