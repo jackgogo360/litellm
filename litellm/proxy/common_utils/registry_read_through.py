@@ -151,16 +151,17 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
     the shared lock, also when another load installed it meanwhile with a credential still holding a reference those
     reads gave a secret for. The unit goes back to the budget when another load installed the model meanwhile. With no
     router, where one install reloads every model, such a model arriving while another holds a unit takes none and
-    spends one only when no load installed it meanwhile. A read-through that finds the budget spent while such models
-    hold units and a load runs waits for the load and checks once more. Other models resync as RegistryReadThrough
-    does, waiting on no secret and installing the rows the first lookup found."""
+    spends one only when no load installed it meanwhile. A read-through that finds the budget spent first gives back the
+    units of waiting models another load installed, and while units are still held for secret reads it waits once for
+    the read-throughs holding them to end and checks again. Other models resync as RegistryReadThrough does, waiting on
+    no secret and installing the rows the first lookup found."""
 
     __slots__ = ("_model_locks", "_units_held_for_reads")
 
     def __init__(self) -> None:
         super().__init__(resync=_resync_model_deployments, is_loaded=_model_is_loaded)
         self._model_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
-        self._units_held_for_reads = 0
+        self._units_held_for_reads: dict[str, float | None] = {}  # mutable-ok: by model, the window of its held unit
 
     async def attempt(self, key: str) -> bool:
         if self._recent_misses.get_cache(key) is not None:
@@ -171,24 +172,36 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
                 return started
             return await self._read_then_installed(key, started)
 
-    async def _started(self, key: str, *, after_a_load: bool = False) -> "bool | _SecretWait":
+    async def _started(self, key: str, *, after_waiting: bool = False) -> "bool | _SecretWait":
         """The result when no resync is needed, when the model is installed now or when the budget is spent, or the wait
-        for the model's secrets. When the budget is spent while models waiting for secrets hold units and a load runs,
-        it first waits for the load, once."""
-        from litellm.proxy import proxy_server
-
+        for the model's secrets. When the budget is spent while models waiting for secrets hold units, it first waits,
+        once, for their read-throughs to end."""
         async with self._lock:
             if self._recent_misses.get_cache(key) is not None:
                 return False
             if self._is_loaded(key):
                 return True
+            if not self._resync_budget_left():
+                self._give_back_units_of_installed_models()
             if self._resync_budget_left():
                 return await self._started_with_budget(key)
-            if after_a_load or not self._units_held_for_reads or not proxy_server.DB_RECONCILE_LOCK.locked():
+            holders: Final = tuple(
+                lock for held in self._units_held_for_reads if (lock := self._model_locks.get(held)) is not None
+            )
+            if after_waiting or not holders:
                 return self._consume_resync_budget(key)
-        async with proxy_server.DB_RECONCILE_LOCK:
-            pass
-        return await self._started(key, after_a_load=True)
+        for holder in holders:
+            async with holder:
+                pass
+        return await self._started(key, after_waiting=True)
+
+    def _give_back_units_of_installed_models(self) -> None:
+        """Under the shared lock: gives back the units models waiting for secrets took in the current window once
+        another load installed them."""
+        for held, window in tuple(self._units_held_for_reads.items()):
+            if window == self._window_started_at and self._is_loaded(held):
+                self._window_resyncs -= 1
+                self._units_held_for_reads[held] = None
 
     async def _started_with_budget(self, key: str) -> "bool | _SecretWait":
         """Under the shared lock, with budget left: installs a model with no secret to wait for, or takes a unit for the
@@ -201,7 +214,7 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
         if proxy_server.llm_router is None and self._units_held_for_reads:
             return _SecretWait(credentials, None)
         _ = self._consume_resync_budget(key)
-        self._units_held_for_reads += 1
+        self._units_held_for_reads[key] = self._window_started_at
         return _SecretWait(credentials, self._window_started_at)
 
     async def _read_then_installed(self, key: str, wait: _SecretWait) -> bool:
@@ -209,14 +222,15 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
             read_first: Final = await _read_first(key, wait.credentials)
             async with self._lock:
                 loaded: Final = self._is_loaded(key)
-                if loaded and wait.unit_taken_in_window == self._window_started_at:
+                if loaded and self._units_held_for_reads.get(key, None) == self._window_started_at:
                     self._window_resyncs -= 1
+                    self._units_held_for_reads[key] = None
                 if loaded and not _misses_a_secret_read(wait.credentials, read_first):
                     return True
                 return await self._installed(key, read_first, spend=not loaded and wait.unit_taken_in_window is None)
         finally:
             if wait.unit_taken_in_window is not None:
-                self._units_held_for_reads -= 1
+                _ = self._units_held_for_reads.pop(key, None)
 
     async def _installed(
         self, key: str, read_first: "SecretsRead | None", *, spend: bool, rows: "_ModelRows | None" = None
