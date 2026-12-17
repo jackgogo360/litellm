@@ -2168,7 +2168,7 @@ async def test_a_read_through_for_an_unknown_model_answers_while_a_load_runs_and
     model_table.find_many = counted_find_models
     read_through: Final = registry_read_through.model_registry_read_through
     async with proxy_server.DB_RECONCILE_LOCK:
-        found: Final = await asyncio.wait_for(read_through.attempt("no-such-model"), timeout=1)
+        found: Final = await asyncio.wait_for(read_through.attempt("no-such-model"), timeout=10)
 
     assert (found, looked_up_by) == (False, [("model_name",), ("model_id",)])
 
@@ -2196,6 +2196,17 @@ async def test_a_model_on_a_credential_with_plain_values_spends_the_resync_budge
     assert found == [True, False]
 
 
+class _LockSignallingAWaiter(asyncio.Lock):
+    def __init__(self) -> None:
+        super().__init__()
+        self.waited_on = asyncio.Event()
+
+    async def acquire(self) -> Literal[True]:
+        if self.locked():
+            self.waited_on.set()
+        return await super().acquire()
+
+
 @pytest.mark.asyncio
 async def test_model_read_throughs_spend_one_unit_of_resync_budget_while_a_load_runs(
     monkeypatch: pytest.MonkeyPatch,
@@ -2209,10 +2220,12 @@ async def test_model_read_throughs_spend_one_unit_of_resync_budget_while_a_load_
         {name: ({"model": "openai/gpt-4o", "litellm_credential_name": "slow-cred"},) for name in names},
         lambda reference: "the secret",
     )
+    load_lock: Final = _LockSignallingAWaiter()
+    monkeypatch.setattr(proxy_server, "DB_RECONCILE_LOCK", load_lock)
     read_through: Final = registry_read_through.model_registry_read_through
-    async with proxy_server.DB_RECONCILE_LOCK:
+    async with load_lock:
         attempts: Final = tuple(asyncio.ensure_future(read_through.attempt(name)) for name in names)
-        await asyncio.sleep(0.2)
+        await asyncio.wait_for(load_lock.waited_on.wait(), timeout=10)
         spent_during_the_load: Final = read_through._window_resyncs
     found: Final = await asyncio.wait_for(asyncio.gather(*attempts), timeout=10)
 

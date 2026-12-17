@@ -385,7 +385,6 @@ def _to_read(credentials: Sequence[CredentialItem], *, running_too: bool) -> Map
 
 
 def has_a_read_to_wait_for(credentials: Sequence[CredentialItem]) -> bool:
-    """Whether read_new_references(credentials, running_too=True) would read or wait for any reference."""
     with _PENDING_READS_LOCK:
         return bool(_to_read(credentials, running_too=True))
 
