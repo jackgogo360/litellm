@@ -18,6 +18,7 @@ would pick a tier it has not loaded.
 """
 
 import asyncio
+import contextlib
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
@@ -139,6 +140,11 @@ class RegistryReadThrough:
             return settled if settled is not None else await self._found(key, self._resync(key))
 
 
+async def _released(lock: asyncio.Lock) -> None:
+    async with lock:
+        pass
+
+
 class _SecretWait(NamedTuple):
     credentials: "tuple[CredentialItem, ...]"
     unit_taken_in_window: float | None
@@ -153,8 +159,8 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
     router, where one install reloads every model, such a model arriving while another holds a unit takes none and
     spends one only when no load installed it meanwhile. A read-through that finds the budget spent first gives back the
     units of waiting models another load installed, and while units are still held for secret reads it waits once for
-    the read-throughs holding them to end and checks again. Other models resync as RegistryReadThrough does, waiting on
-    no secret and installing the rows the first lookup found."""
+    the read-throughs holding them to end, at most until the budget window ends, and checks again. Other models resync
+    as RegistryReadThrough does, waiting on no secret and installing the rows the first lookup found."""
 
     __slots__ = ("_model_locks", "_units_held_for_reads")
 
@@ -175,7 +181,7 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
     async def _started(self, key: str, *, after_waiting: bool = False) -> "bool | _SecretWait":
         """The result when no resync is needed, when the model is installed now or when the budget is spent, or the wait
         for the model's secrets. When the budget is spent while models waiting for secrets hold units, it first waits,
-        once, for their read-throughs to end."""
+        once, for their read-throughs to end or for the budget window to end, whichever comes first."""
         async with self._lock:
             if self._recent_misses.get_cache(key) is not None:
                 return False
@@ -190,9 +196,9 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
             )
             if after_waiting or not holders:
                 return self._consume_resync_budget(key)
-        for holder in holders:
-            async with holder:
-                pass
+            window_left: Final = self._window_started_at + self._resync_window_seconds - time.monotonic()
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.gather(*(_released(holder) for holder in holders)), timeout=window_left)
         return await self._started(key, after_waiting=True)
 
     def _give_back_units_of_installed_models(self) -> None:

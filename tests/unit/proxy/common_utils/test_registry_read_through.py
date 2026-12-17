@@ -2404,6 +2404,29 @@ async def test_a_model_that_finds_the_budget_held_by_a_model_waiting_for_a_secre
 
 
 @pytest.mark.asyncio
+async def test_a_model_that_finds_the_budget_held_by_a_model_whose_secret_read_hangs_waits_only_until_the_window_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_utils import registry_read_through
+
+    get_secret, reading, answer = _blocked_secret_read()
+    _model_read_through_rig(monkeypatch, _CREDENTIAL_AND_OWN_KEY_MODELS, get_secret)
+    read_through: Final = registry_read_through.model_registry_read_through
+    monkeypatch.setattr(read_through, "_max_resyncs_per_window", 1)
+    monkeypatch.setattr(read_through, "_resync_window_seconds", 0.5)
+    waiting: Final = asyncio.ensure_future(read_through.attempt("credential-model"))
+    try:
+        assert await asyncio.to_thread(reading.wait, 10)
+        own_key_found: Final = await asyncio.wait_for(read_through.attempt("own-key-model"), timeout=5)
+        still_waiting: Final = not waiting.done()
+    finally:
+        answer.set()
+    found: Final = await asyncio.wait_for(waiting, timeout=10)
+
+    assert (own_key_found, still_waiting, found) == (True, True, True)
+
+
+@pytest.mark.asyncio
 async def test_a_unit_a_waiting_model_took_in_an_earlier_window_never_goes_back_into_the_current_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
