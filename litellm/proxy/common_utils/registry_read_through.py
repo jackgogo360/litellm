@@ -160,17 +160,18 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
     spends one only when no load installed it meanwhile. After its secrets are read, such a model waits for a running
     load to end before it takes the shared lock. A read-through that finds the budget spent first gives back the units
     of waiting models another load installed. If the budget is still spent, it waits once and checks again: with no
-    router, for the read-throughs holding units; with a router, for a running load, when a model holding a unit took it
-    while that load ran; either way at most until the budget window ends. Otherwise it is refused at once. Other models
-    resync as RegistryReadThrough does, waiting on no secret and installing the rows the first lookup found."""
+    router, for the read-throughs holding units; with a router, for the end of each load during which a model still
+    waiting took its unit; either way at most until the budget window ends. Otherwise it is refused at once. Other
+    models resync as RegistryReadThrough does, waiting on no secret and installing the rows the first lookup found."""
 
-    __slots__ = ("_model_locks", "_units_held_for_reads", "_units_taken_during_a_load")
+    __slots__ = ("_load_end", "_load_ends_by_model", "_model_locks", "_units_held_for_reads")
 
     def __init__(self) -> None:
         super().__init__(resync=_resync_model_deployments, is_loaded=_model_is_loaded)
         self._model_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._units_held_for_reads: dict[str, float | None] = {}  # mutable-ok: by model, the window of its held unit
-        self._units_taken_during_a_load: set[str] = set()  # mutable-ok: models whose held unit was taken during a load
+        self._load_end: asyncio.Task[None] | None = None
+        self._load_ends_by_model: dict[str, asyncio.Task[None]] = {}  # mutable-ok: by model, its unit's load's end
 
     async def attempt(self, key: str) -> bool:
         if self._recent_misses.get_cache(key) is not None:
@@ -202,16 +203,14 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
 
     def _spent_budget_wait(self) -> "Awaitable[object] | None":
         """Under the shared lock, with the budget spent: the end of the budget window or, if it comes first, with no
-        router the end of the read-throughs holding units, and with a router the end of a running load when a model
-        holding a unit took it while a load ran; otherwise None."""
+        router the end of the read-throughs holding units, and with a router the end of each load still running during
+        which a model still waiting took its unit; otherwise None."""
         from litellm.proxy import proxy_server
 
         window_left: Final = self._window_started_at + self._resync_window_seconds - time.monotonic()
         if proxy_server.llm_router is not None:
-            load: Final = proxy_server.DB_RECONCILE_LOCK
-            if load.locked() and not self._units_taken_during_a_load.isdisjoint(self._units_held_for_reads):
-                return asyncio.wait_for(_released(load), timeout=window_left)
-            return None
+            loads: Final = {end for end in self._load_ends_by_model.values() if not end.done()}
+            return asyncio.wait(loads, timeout=window_left) if loads else None
         holders: Final = tuple(
             lock for held in self._units_held_for_reads if (lock := self._model_locks.get(held)) is not None
         )
@@ -240,8 +239,15 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
         _ = self._consume_resync_budget(key)
         self._units_held_for_reads[key] = self._window_started_at
         if proxy_server.DB_RECONCILE_LOCK.locked():
-            self._units_taken_during_a_load.add(key)
+            self._load_ends_by_model[key] = self._end_of_the_running_load(proxy_server.DB_RECONCILE_LOCK)
         return _SecretWait(credentials, self._window_started_at)
+
+    def _end_of_the_running_load(self, load: asyncio.Lock) -> "asyncio.Task[None]":
+        """The task that takes and frees `load` once the load holding it ends, shared by the models taking a unit
+        during it."""
+        if self._load_end is None or self._load_end.done():
+            self._load_end = asyncio.ensure_future(_released(load))
+        return self._load_end
 
     async def _read_then_installed(self, key: str, wait: _SecretWait) -> bool:
         from litellm.proxy import proxy_server
@@ -260,7 +266,7 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
         finally:
             if wait.unit_taken_in_window is not None:
                 _ = self._units_held_for_reads.pop(key, None)
-                self._units_taken_during_a_load.discard(key)
+                _ = self._load_ends_by_model.pop(key, None)
 
     async def _installed(
         self, key: str, read_first: "SecretsRead | None", *, spend: bool, rows: "_ModelRows | None" = None
