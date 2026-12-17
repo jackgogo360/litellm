@@ -160,9 +160,9 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
     spends one only when no load installed it meanwhile. After its secrets are read, such a model waits for a running
     load to end before it takes the shared lock. A read-through that finds the budget spent first gives back the units
     of waiting models another load installed. If the budget is still spent, it waits once and checks again: with no
-    router, for the read-throughs holding units, at most until the budget window ends; with a router, for a running
-    load, when a model holding a unit took it while that load ran. Otherwise it is refused at once. Other models resync
-    as RegistryReadThrough does, waiting on no secret and installing the rows the first lookup found."""
+    router, for the read-throughs holding units; with a router, for a running load, when a model holding a unit took it
+    while that load ran; either way at most until the budget window ends. Otherwise it is refused at once. Other models
+    resync as RegistryReadThrough does, waiting on no secret and installing the rows the first lookup found."""
 
     __slots__ = ("_model_locks", "_units_held_for_reads", "_units_taken_during_a_load")
 
@@ -201,22 +201,22 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
         return await self._started(key, after_waiting=True)
 
     def _spent_budget_wait(self) -> "Awaitable[object] | None":
-        """Under the shared lock, with the budget spent: with no router, the end of the read-throughs holding units or
-        of the budget window, whichever comes first; with a router, the end of a running load when a model holding a
-        unit took it while a load ran; otherwise None."""
+        """Under the shared lock, with the budget spent: the end of the budget window or, if it comes first, with no
+        router the end of the read-throughs holding units, and with a router the end of a running load when a model
+        holding a unit took it while a load ran; otherwise None."""
         from litellm.proxy import proxy_server
 
+        window_left: Final = self._window_started_at + self._resync_window_seconds - time.monotonic()
         if proxy_server.llm_router is not None:
             load: Final = proxy_server.DB_RECONCILE_LOCK
             if load.locked() and not self._units_taken_during_a_load.isdisjoint(self._units_held_for_reads):
-                return _released(load)
+                return asyncio.wait_for(_released(load), timeout=window_left)
             return None
         holders: Final = tuple(
             lock for held in self._units_held_for_reads if (lock := self._model_locks.get(held)) is not None
         )
         if not holders:
             return None
-        window_left: Final = self._window_started_at + self._resync_window_seconds - time.monotonic()
         return asyncio.wait_for(asyncio.gather(*(_released(holder) for holder in holders)), timeout=window_left)
 
     def _give_back_units_of_installed_models(self) -> None:
