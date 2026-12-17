@@ -157,17 +157,20 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
     the shared lock, also when another load installed it meanwhile with a credential still holding a reference those
     reads gave a secret for. The unit goes back to the budget when another load installed the model meanwhile. With no
     router, where one install reloads every model, such a model arriving while another holds a unit takes none and
-    spends one only when no load installed it meanwhile. A read-through that finds the budget spent first gives back the
-    units of waiting models another load installed, and while units are still held for secret reads it waits once for
-    the read-throughs holding them to end, at most until the budget window ends, and checks again. Other models resync
+    spends one only when no load installed it meanwhile. After its secrets are read, such a model waits for a running
+    load to end before it takes the shared lock. A read-through that finds the budget spent first gives back the units
+    of waiting models another load installed. If the budget is still spent, it waits once and checks again: with no
+    router, for the read-throughs holding units, at most until the budget window ends; with a router, for a running
+    load, when a model holding a unit took it while that load ran. Otherwise it is refused at once. Other models resync
     as RegistryReadThrough does, waiting on no secret and installing the rows the first lookup found."""
 
-    __slots__ = ("_model_locks", "_units_held_for_reads")
+    __slots__ = ("_model_locks", "_units_held_for_reads", "_units_taken_during_a_load")
 
     def __init__(self) -> None:
         super().__init__(resync=_resync_model_deployments, is_loaded=_model_is_loaded)
         self._model_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._units_held_for_reads: dict[str, float | None] = {}  # mutable-ok: by model, the window of its held unit
+        self._units_taken_during_a_load: set[str] = set()  # mutable-ok: models whose held unit was taken during a load
 
     async def attempt(self, key: str) -> bool:
         if self._recent_misses.get_cache(key) is not None:
@@ -180,8 +183,7 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
 
     async def _started(self, key: str, *, after_waiting: bool = False) -> "bool | _SecretWait":
         """The result when no resync is needed, when the model is installed now or when the budget is spent, or the wait
-        for the model's secrets. When the budget is spent while models waiting for secrets hold units, it first waits,
-        once, for their read-throughs to end or for the budget window to end, whichever comes first."""
+        for the model's secrets. When the budget is spent, it first waits once for what _spent_budget_wait returns."""
         async with self._lock:
             if self._recent_misses.get_cache(key) is not None:
                 return False
@@ -191,15 +193,31 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
                 self._give_back_units_of_installed_models()
             if self._resync_budget_left():
                 return await self._started_with_budget(key)
-            holders: Final = tuple(
-                lock for held in self._units_held_for_reads if (lock := self._model_locks.get(held)) is not None
-            )
-            if after_waiting or not holders:
+            wait: Final = None if after_waiting else self._spent_budget_wait()
+            if wait is None:
                 return self._consume_resync_budget(key)
-            window_left: Final = self._window_started_at + self._resync_window_seconds - time.monotonic()
         with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(asyncio.gather(*(_released(holder) for holder in holders)), timeout=window_left)
+            await wait
         return await self._started(key, after_waiting=True)
+
+    def _spent_budget_wait(self) -> "Awaitable[object] | None":
+        """Under the shared lock, with the budget spent: with no router, the end of the read-throughs holding units or
+        of the budget window, whichever comes first; with a router, the end of a running load when a model holding a
+        unit took it while a load ran; otherwise None."""
+        from litellm.proxy import proxy_server
+
+        if proxy_server.llm_router is not None:
+            load: Final = proxy_server.DB_RECONCILE_LOCK
+            if load.locked() and not self._units_taken_during_a_load.isdisjoint(self._units_held_for_reads):
+                return _released(load)
+            return None
+        holders: Final = tuple(
+            lock for held in self._units_held_for_reads if (lock := self._model_locks.get(held)) is not None
+        )
+        if not holders:
+            return None
+        window_left: Final = self._window_started_at + self._resync_window_seconds - time.monotonic()
+        return asyncio.wait_for(asyncio.gather(*(_released(holder) for holder in holders)), timeout=window_left)
 
     def _give_back_units_of_installed_models(self) -> None:
         """Under the shared lock: gives back the units models waiting for secrets took in the current window once
@@ -221,11 +239,16 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
             return _SecretWait(credentials, None)
         _ = self._consume_resync_budget(key)
         self._units_held_for_reads[key] = self._window_started_at
+        if proxy_server.DB_RECONCILE_LOCK.locked():
+            self._units_taken_during_a_load.add(key)
         return _SecretWait(credentials, self._window_started_at)
 
     async def _read_then_installed(self, key: str, wait: _SecretWait) -> bool:
+        from litellm.proxy import proxy_server
+
         try:
             read_first: Final = await _read_first(key, wait.credentials)
+            await _released(proxy_server.DB_RECONCILE_LOCK)
             async with self._lock:
                 loaded: Final = self._is_loaded(key)
                 if loaded and self._units_held_for_reads.get(key, None) == self._window_started_at:
@@ -237,6 +260,7 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
         finally:
             if wait.unit_taken_in_window is not None:
                 _ = self._units_held_for_reads.pop(key, None)
+                self._units_taken_during_a_load.discard(key)
 
     async def _installed(
         self, key: str, read_first: "SecretsRead | None", *, spend: bool, rows: "_ModelRows | None" = None

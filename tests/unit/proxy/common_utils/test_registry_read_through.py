@@ -1,6 +1,6 @@
 import asyncio
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
@@ -1850,6 +1850,7 @@ def _fresh_model_read_through(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(model_registry_read_through, "_lock", asyncio.Lock())
     monkeypatch.setattr(model_registry_read_through, "_model_locks", weakref.WeakValueDictionary())
     monkeypatch.setattr(model_registry_read_through, "_units_held_for_reads", {})
+    monkeypatch.setattr(model_registry_read_through, "_units_taken_during_a_load", set())
     monkeypatch.setattr(model_registry_read_through, "_recent_misses", InMemoryCache(max_size_in_memory=1000))
     monkeypatch.setattr(model_registry_read_through, "_is_loaded", nothing_loaded)
     monkeypatch.setattr(model_registry_read_through, "_window_started_at", float("-inf"))
@@ -2200,18 +2201,21 @@ async def test_a_model_on_a_credential_with_plain_values_spends_the_resync_budge
 
 
 class _LockSignallingAWaiter(asyncio.Lock):
-    def __init__(self) -> None:
+    def __init__(self, waiters: int = 1) -> None:
         super().__init__()
+        self.waiters_left_to_signal = waiters
         self.waited_on = asyncio.Event()
 
     async def acquire(self) -> Literal[True]:
         if self.locked():
-            self.waited_on.set()
+            self.waiters_left_to_signal -= 1
+            if self.waiters_left_to_signal <= 0:
+                self.waited_on.set()
         return await super().acquire()
 
 
 @pytest.mark.asyncio
-async def test_credential_model_read_throughs_during_a_load_that_installs_them_end_on_one_unit_of_resync_budget(
+async def test_credential_model_read_throughs_during_a_load_that_installs_them_give_back_their_units(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import litellm.proxy.proxy_server as proxy_server
@@ -2223,7 +2227,7 @@ async def test_credential_model_read_throughs_during_a_load_that_installs_them_e
         {name: ({"model": "openai/gpt-4o", "litellm_credential_name": "slow-cred"},) for name in names},
         lambda reference: "the secret",
     )
-    load_lock: Final = _LockSignallingAWaiter()
+    load_lock: Final = _LockSignallingAWaiter(waiters=len(names))
     monkeypatch.setattr(proxy_server, "DB_RECONCILE_LOCK", load_lock)
     read_through: Final = registry_read_through.model_registry_read_through
     loaded: Final[set[str]] = set()
@@ -2235,7 +2239,7 @@ async def test_credential_model_read_throughs_during_a_load_that_installs_them_e
         loaded.update(names)
     found: Final = await asyncio.wait_for(asyncio.gather(*attempts), timeout=10)
 
-    assert (held_during_the_load, found, read_through._window_resyncs) == (3, [True] * 3, 1)
+    assert (held_during_the_load, found, read_through._window_resyncs) == (3, [True] * 3, 0)
 
 
 @pytest.mark.asyncio
@@ -2294,7 +2298,7 @@ async def test_a_credential_model_keeps_the_resync_budget_it_found_on_arrival_wh
 
 
 @pytest.mark.asyncio
-async def test_a_credential_model_that_finds_the_budget_held_for_a_secret_read_during_a_load_waits_for_its_holder(
+async def test_a_credential_model_that_finds_the_budget_held_by_a_model_that_took_it_during_a_load_waits_for_the_load(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import litellm.proxy.proxy_server as proxy_server
@@ -2319,6 +2323,25 @@ async def test_a_credential_model_that_finds_the_budget_held_for_a_secret_read_d
     found: Final = await asyncio.wait_for(asyncio.gather(*attempts), timeout=10)
 
     assert found == [True, True]
+
+
+def _without_a_router(monkeypatch: pytest.MonkeyPatch, names: Iterable[str]) -> list[str]:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.proxy.common_utils import registry_read_through
+
+    every_model: Final = frozenset(names)
+    loaded: Final[set[str]] = set()
+    reloads: Final[list[str]] = []
+
+    async def reload_every_model() -> None:
+        reloads.append("every model")
+        loaded.update(every_model)
+
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    monkeypatch.setattr(registry_read_through, "_reload_every_model", reload_every_model)
+    monkeypatch.setattr(registry_read_through, "_model_is_loaded", lambda name: name in loaded)
+    monkeypatch.setattr(registry_read_through.model_registry_read_through, "_is_loaded", lambda name: name in loaded)
+    return reloads
 
 
 def _blocked_secret_read() -> tuple[Callable[[str], str], threading.Event, threading.Event]:
@@ -2379,13 +2402,90 @@ async def test_a_model_that_finds_the_budget_held_by_a_waiting_model_another_loa
 
 
 @pytest.mark.asyncio
-async def test_a_model_that_finds_the_budget_held_by_a_model_waiting_for_a_secret_waits_for_it_then_resyncs(
+async def test_with_a_router_a_model_that_finds_the_budget_held_by_a_model_waiting_for_a_secret_is_refused_at_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.proxy.common_utils import registry_read_through
 
     get_secret, reading, answer = _blocked_secret_read()
     _model_read_through_rig(monkeypatch, _CREDENTIAL_AND_OWN_KEY_MODELS, get_secret)
+    read_through: Final = registry_read_through.model_registry_read_through
+    monkeypatch.setattr(read_through, "_max_resyncs_per_window", 1)
+    waiting: Final = asyncio.ensure_future(read_through.attempt("credential-model"))
+    try:
+        assert await asyncio.to_thread(reading.wait, 10)
+        own_key_found: Final = await asyncio.wait_for(read_through.attempt("own-key-model"), timeout=1)
+        still_waiting: Final = not waiting.done()
+    finally:
+        answer.set()
+    found: Final = await asyncio.wait_for(waiting, timeout=10)
+
+    assert (own_key_found, still_waiting, found) == (False, True, True)
+
+
+@pytest.mark.asyncio
+async def test_with_a_router_a_model_that_finds_the_budget_spent_during_a_load_is_refused_at_once_when_no_unit_was_taken_during_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.proxy.common_utils import registry_read_through
+
+    get_secret, reading, answer = _blocked_secret_read()
+    _model_read_through_rig(monkeypatch, _CREDENTIAL_AND_OWN_KEY_MODELS, get_secret)
+    load_lock: Final = _LockSignallingAWaiter()
+    monkeypatch.setattr(proxy_server, "DB_RECONCILE_LOCK", load_lock)
+    read_through: Final = registry_read_through.model_registry_read_through
+    monkeypatch.setattr(read_through, "_max_resyncs_per_window", 1)
+    waiting: Final = asyncio.ensure_future(read_through.attempt("credential-model"))
+    try:
+        assert await asyncio.to_thread(reading.wait, 10)
+        async with load_lock:
+            own_key_found: Final = await asyncio.wait_for(read_through.attempt("own-key-model"), timeout=1)
+            waited_on_the_load: Final = load_lock.waited_on.is_set()
+    finally:
+        answer.set()
+    found: Final = await asyncio.wait_for(waiting, timeout=10)
+
+    assert (own_key_found, waited_on_the_load, found) == (False, False, True)
+
+
+@pytest.mark.asyncio
+async def test_a_model_that_read_its_secrets_waits_for_a_running_load_without_holding_the_shared_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.proxy.common_utils import registry_read_through
+
+    get_secret, reading, answer = _blocked_secret_read()
+    _model_read_through_rig(monkeypatch, _CREDENTIAL_AND_OWN_KEY_MODELS, get_secret)
+    load_lock: Final = _LockSignallingAWaiter()
+    monkeypatch.setattr(proxy_server, "DB_RECONCILE_LOCK", load_lock)
+    read_through: Final = registry_read_through.model_registry_read_through
+    monkeypatch.setattr(read_through, "_max_resyncs_per_window", 1)
+    waiting: Final = asyncio.ensure_future(read_through.attempt("credential-model"))
+    try:
+        assert await asyncio.to_thread(reading.wait, 10)
+        async with load_lock:
+            answer.set()
+            await asyncio.wait_for(load_lock.waited_on.wait(), timeout=10)
+            unknown_found: Final = await asyncio.wait_for(read_through.attempt("no-such-model"), timeout=1)
+            still_waiting: Final = not waiting.done()
+    finally:
+        answer.set()
+    found: Final = await asyncio.wait_for(waiting, timeout=10)
+
+    assert (unknown_found, still_waiting, found) == (False, True, True)
+
+
+@pytest.mark.asyncio
+async def test_with_no_router_a_model_that_finds_the_budget_held_by_a_model_waiting_for_a_secret_waits_for_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_utils import registry_read_through
+
+    get_secret, reading, answer = _blocked_secret_read()
+    _model_read_through_rig(monkeypatch, _CREDENTIAL_AND_OWN_KEY_MODELS, get_secret)
+    reloads: Final = _without_a_router(monkeypatch, _CREDENTIAL_AND_OWN_KEY_MODELS)
     read_through: Final = registry_read_through.model_registry_read_through
     monkeypatch.setattr(read_through, "_max_resyncs_per_window", 1)
     holder_lock: Final = _LockSignallingAWaiter()
@@ -2395,16 +2495,15 @@ async def test_a_model_that_finds_the_budget_held_by_a_model_waiting_for_a_secre
         assert await asyncio.to_thread(reading.wait, 10)
         own_key: Final = asyncio.ensure_future(read_through.attempt("own-key-model"))
         await asyncio.wait_for(holder_lock.waited_on.wait(), timeout=10)
-        read_through._window_started_at = float("-inf")
     finally:
         answer.set()
     found: Final = await asyncio.wait_for(asyncio.gather(waiting, own_key), timeout=10)
 
-    assert (found, read_through._window_resyncs) == ([True, True], 1)
+    assert (found, reloads, read_through._window_resyncs) == ([True, True], ["every model"], 1)
 
 
 @pytest.mark.asyncio
-async def test_a_model_that_finds_the_budget_held_by_a_model_whose_secret_read_hangs_waits_only_until_the_window_ends(
+async def test_with_no_router_a_model_that_finds_the_budget_held_by_a_model_whose_secret_read_hangs_waits_until_the_window_ends(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.proxy.common_utils import registry_read_through
@@ -2413,6 +2512,7 @@ async def test_a_model_that_finds_the_budget_held_by_a_model_whose_secret_read_h
 
     get_secret, reading, answer = _blocked_secret_read()
     _model_read_through_rig(monkeypatch, _CREDENTIAL_AND_OWN_KEY_MODELS, get_secret)
+    _ = _without_a_router(monkeypatch, _CREDENTIAL_AND_OWN_KEY_MODELS)
     read_through: Final = registry_read_through.model_registry_read_through
     monkeypatch.setattr(read_through, "_max_resyncs_per_window", 1)
     clock: Final = FakeClock()
@@ -2451,21 +2551,18 @@ async def test_a_unit_a_waiting_model_took_in_an_earlier_window_never_goes_back_
     monkeypatch.setattr(read_through, "_max_resyncs_per_window", 1)
     loaded: Final[set[str]] = set()
     monkeypatch.setattr(read_through, "_is_loaded", lambda name: name in loaded)
-    holder_lock: Final = _LockSignallingAWaiter()
-    read_through._model_locks["credential-model"] = holder_lock
     waiting: Final = asyncio.ensure_future(read_through.attempt("credential-model"))
     try:
         assert await asyncio.to_thread(reading.wait, 10)
         read_through._window_started_at = float("-inf")
         found_in_the_next_window: Final = await asyncio.wait_for(read_through.attempt("own-key-model"), timeout=10)
         loaded.add("credential-model")
-        second: Final = asyncio.ensure_future(read_through.attempt("second-own-key-model"))
-        await asyncio.wait_for(holder_lock.waited_on.wait(), timeout=10)
+        second_found: Final = await asyncio.wait_for(read_through.attempt("second-own-key-model"), timeout=5)
     finally:
         answer.set()
-    found: Final = await asyncio.wait_for(asyncio.gather(waiting, second), timeout=10)
+    found: Final = await asyncio.wait_for(waiting, timeout=10)
 
-    assert (found_in_the_next_window, found, read_through._window_resyncs) == (True, [True, False], 1)
+    assert (found_in_the_next_window, second_found, found, read_through._window_resyncs) == (True, False, True, 1)
 
 
 @pytest.mark.asyncio
