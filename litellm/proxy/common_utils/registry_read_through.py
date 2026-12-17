@@ -21,7 +21,7 @@ import asyncio
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple, TypeAlias
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -114,15 +114,14 @@ class RegistryReadThrough:
         self._window_resyncs += 1
         return True
 
-    def _needs_a_resync(self, key: str, *, spend: bool = True) -> bool | None:
-        """Under the lock: None to resync, or the result when no resync is needed or the budget is spent. With `spend`
-        False it checks the budget without spending it."""
+    def _needs_a_resync(self, key: str) -> bool | None:
+        """Under the lock: None to resync, spending a unit of the budget, or the result when no resync is needed or the
+        budget is spent."""
         if self._recent_misses.get_cache(key) is not None:
             return False
         if self._is_loaded(key):
             return True
-        budget_left: Final = self._consume_resync_budget(key) if spend else self._resync_budget_left(key)
-        return None if budget_left else False
+        return None if self._consume_resync_budget(key) else False
 
     async def _found(self, key: str, resync: Awaitable[bool]) -> bool:
         try:
@@ -142,37 +141,76 @@ class RegistryReadThrough:
             return settled if settled is not None else await self._found(key, self._resync(key))
 
 
+class _BudgetHeldForReads(NamedTuple):
+    credentials: "tuple[CredentialItem, ...]"
+    window_started_at: float
+    finished: asyncio.Event
+
+
 class _ModelRegistryReadThrough(RegistryReadThrough):
     """With a secret manager set, a model whose rows name stored credentials holding a reference new to this worker, or
-    one that has never given a secret, waits for their secrets outside the lock every model read-through shares,
-    holding a lock of its own, then is looked up again and installed under the shared lock, also when another load
-    installed it meanwhile with a credential still holding a reference those reads gave a secret for. It spends a unit
-    of the resync budget only when no other load installed it meanwhile. Other models resync as RegistryReadThrough
-    does, waiting on no secret and installing the rows the first lookup found."""
+    one that has never given a secret, takes a unit of the resync budget on arrival and waits for their secrets outside
+    the lock every model read-through shares, holding a lock of its own, then is looked up again and installed under
+    the shared lock, also when another load installed it meanwhile with a credential still holding a reference those
+    reads gave a secret for. The unit goes back to the budget when another load installed the model meanwhile. A
+    read-through that finds the budget spent while such waits hold part of it waits for them to finish and checks once
+    more. Other models resync as RegistryReadThrough does, waiting on no secret and installing the rows the first lookup
+    found."""
 
-    __slots__ = ("_model_locks",)
+    __slots__ = ("_budget_held_for_reads", "_model_locks")
 
     def __init__(self) -> None:
         super().__init__(resync=_resync_model_deployments, is_loaded=_model_is_loaded)
         self._model_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+        self._budget_held_for_reads: frozenset[asyncio.Event] = frozenset()
 
     async def attempt(self, key: str) -> bool:
         if self._recent_misses.get_cache(key) is not None:
             return False
         async with self._model_locks.setdefault(key, asyncio.Lock()):
+            first: Final = await self._started(key)
+            if isinstance(first, frozenset):
+                for finished in first:
+                    _ = await finished.wait()
+            started: Final = await self._started(key) if isinstance(first, frozenset) else first
+            if isinstance(started, frozenset):
+                return False
+            if isinstance(started, bool):
+                return started
+            return await self._read_then_installed(key, started)
+
+    async def _started(self, key: str) -> "bool | frozenset[asyncio.Event] | _BudgetHeldForReads":
+        """The result when no resync is needed, when the model is installed now or when the budget is spent with no wait
+        for secrets holding part of it; the waits holding part of a spent budget; or the unit taken for a wait for the
+        model's secrets."""
+        async with self._lock:
+            if self._recent_misses.get_cache(key) is not None:
+                return False
+            if self._is_loaded(key):
+                return True
+            if not self._resync_budget_left(key):
+                return self._budget_held_for_reads or False
+            rows, credentials = await _rows_and_credentials_to_read_first(key)
+            if not credentials:
+                return await self._installed(key, None, spend=True, rows=rows)
+            _ = self._consume_resync_budget(key)
+            held: Final = _BudgetHeldForReads(credentials, self._window_started_at, asyncio.Event())
+            self._budget_held_for_reads = self._budget_held_for_reads | {held.finished}
+            return held
+
+    async def _read_then_installed(self, key: str, held: _BudgetHeldForReads) -> bool:
+        try:
+            read_first: Final = await _read_first(key, held.credentials)
             async with self._lock:
-                settled: Final = self._needs_a_resync(key, spend=False)
-                if settled is not None:
-                    return settled
-                rows, credentials = await _rows_and_credentials_to_read_first(key)
-                if not credentials:
-                    return await self._installed(key, None, spend=True, rows=rows)
-            read_first: Final = await _read_first(key, credentials)
-            async with self._lock:
-                loaded: Final = self._is_loaded(key)
-                if loaded and not _misses_a_secret_read(credentials, read_first):
-                    return True
-                return await self._installed(key, read_first, spend=not loaded)
+                if self._is_loaded(key):
+                    if self._window_started_at == held.window_started_at:
+                        self._window_resyncs -= 1
+                    if not _misses_a_secret_read(held.credentials, read_first):
+                        return True
+                return await self._installed(key, read_first, spend=False)
+        finally:
+            self._budget_held_for_reads = self._budget_held_for_reads - {held.finished}
+            held.finished.set()
 
     async def _installed(
         self, key: str, read_first: "SecretsRead | None", *, spend: bool, rows: "_ModelRows | None" = None

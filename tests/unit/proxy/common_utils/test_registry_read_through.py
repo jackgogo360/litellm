@@ -1847,6 +1847,7 @@ def _fresh_model_read_through(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(proxy_server, "DB_RECONCILE_LOCK", asyncio.Lock())
     monkeypatch.setattr(model_registry_read_through, "_lock", asyncio.Lock())
     monkeypatch.setattr(model_registry_read_through, "_model_locks", weakref.WeakValueDictionary())
+    monkeypatch.setattr(model_registry_read_through, "_budget_held_for_reads", frozenset())
     monkeypatch.setattr(model_registry_read_through, "_recent_misses", InMemoryCache(max_size_in_memory=1000))
     monkeypatch.setattr(model_registry_read_through, "_is_loaded", nothing_loaded)
     monkeypatch.setattr(model_registry_read_through, "_window_started_at", float("-inf"))
@@ -2208,7 +2209,7 @@ class _LockSignallingAWaiter(asyncio.Lock):
 
 
 @pytest.mark.asyncio
-async def test_model_read_throughs_spend_one_unit_of_resync_budget_while_a_load_runs(
+async def test_credential_model_read_throughs_during_a_load_that_installs_them_end_on_one_unit_of_resync_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import litellm.proxy.proxy_server as proxy_server
@@ -2223,13 +2224,97 @@ async def test_model_read_throughs_spend_one_unit_of_resync_budget_while_a_load_
     load_lock: Final = _LockSignallingAWaiter()
     monkeypatch.setattr(proxy_server, "DB_RECONCILE_LOCK", load_lock)
     read_through: Final = registry_read_through.model_registry_read_through
+    loaded: Final[set[str]] = set()
+    monkeypatch.setattr(read_through, "_is_loaded", lambda name: name in loaded)
     async with load_lock:
         attempts: Final = tuple(asyncio.ensure_future(read_through.attempt(name)) for name in names)
         await asyncio.wait_for(load_lock.waited_on.wait(), timeout=10)
-        spent_during_the_load: Final = read_through._window_resyncs
+        held_during_the_load: Final = read_through._window_resyncs
+        loaded.update(names)
     found: Final = await asyncio.wait_for(asyncio.gather(*attempts), timeout=10)
 
-    assert (spent_during_the_load, found) == (1, [True] * 3)
+    assert (held_during_the_load, found, read_through._window_resyncs) == (3, [True] * 3, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_credential_model_keeps_the_resync_budget_it_found_on_arrival_while_it_waits_for_a_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.proxy.common_utils import registry_read_through
+
+    reading: Final = threading.Event()
+    answer: Final = threading.Event()
+
+    def get_secret(reference: str) -> str:
+        reading.set()
+        _ = answer.wait(timeout=30)
+        return "the secret"
+
+    _model_read_through_rig(
+        monkeypatch,
+        {"credential-model": ({"model": "openai/gpt-4o", "litellm_credential_name": "slow-cred"},)},
+        get_secret,
+    )
+    model_table: Final = proxy_server.prisma_client.db.litellm_proxymodeltable
+    find_models: Final = model_table.find_many
+    looked_up: Final[list[str]] = []
+
+    async def counted_find_models(where: "Mapping[str, str]") -> object:
+        looked_up.extend(where.values())
+        return await find_models(where=where)
+
+    model_table.find_many = counted_find_models
+    read_through: Final = registry_read_through.model_registry_read_through
+    monkeypatch.setattr(read_through, "_max_resyncs_per_window", 3)
+    unknown_names: Final = ("no-such-model-0", "no-such-model-1", "no-such-model-2")
+    waiting: Final = asyncio.ensure_future(read_through.attempt("credential-model"))
+    try:
+        assert await asyncio.to_thread(reading.wait, 10)
+        found_with_budget_left: Final = await asyncio.wait_for(
+            asyncio.gather(*(read_through.attempt(name) for name in unknown_names[:-1])), timeout=10
+        )
+        found_once_spent: Final = asyncio.ensure_future(read_through.attempt(unknown_names[-1]))
+    finally:
+        answer.set()
+
+    found: Final = await asyncio.wait_for(asyncio.gather(waiting, found_once_spent), timeout=10)
+
+    assert (found_with_budget_left, found, unknown_names[-1] in looked_up, read_through._budget_held_for_reads) == (
+        [False, False],
+        [True, False],
+        False,
+        frozenset(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_model_read_through_makes_no_lookup_once_the_resync_budget_is_spent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.proxy.common_utils import registry_read_through
+
+    _model_read_through_rig(
+        monkeypatch, {"own-key-model": ({"model": "openai/gpt-4o"},)}, lambda reference: "the secret"
+    )
+    model_table: Final = proxy_server.prisma_client.db.litellm_proxymodeltable
+    find_models: Final = model_table.find_many
+    looked_up: Final[list[str]] = []
+
+    async def counted_find_models(where: "Mapping[str, str]") -> object:
+        looked_up.extend(where.values())
+        return await find_models(where=where)
+
+    model_table.find_many = counted_find_models
+    read_through: Final = registry_read_through.model_registry_read_through
+    monkeypatch.setattr(read_through, "_max_resyncs_per_window", 1)
+
+    found: Final = [await read_through.attempt(name) for name in ("own-key-model", "no-such-model")]
+
+    assert (found, looked_up) == ([True, False], ["own-key-model"])
 
 
 @pytest.mark.asyncio
