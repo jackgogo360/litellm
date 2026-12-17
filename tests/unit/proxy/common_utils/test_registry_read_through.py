@@ -2409,15 +2409,24 @@ async def test_a_model_that_finds_the_budget_held_by_a_model_whose_secret_read_h
 ) -> None:
     from litellm.proxy.common_utils import registry_read_through
 
+    from types import SimpleNamespace
+
     get_secret, reading, answer = _blocked_secret_read()
     _model_read_through_rig(monkeypatch, _CREDENTIAL_AND_OWN_KEY_MODELS, get_secret)
     read_through: Final = registry_read_through.model_registry_read_through
     monkeypatch.setattr(read_through, "_max_resyncs_per_window", 1)
-    monkeypatch.setattr(read_through, "_resync_window_seconds", 0.5)
+    clock: Final = FakeClock()
+    monkeypatch.setattr(registry_read_through, "time", SimpleNamespace(monotonic=clock))
+    holder_lock: Final = _LockSignallingAWaiter()
+    read_through._model_locks["credential-model"] = holder_lock
     waiting: Final = asyncio.ensure_future(read_through.attempt("credential-model"))
     try:
         assert await asyncio.to_thread(reading.wait, 10)
-        own_key_found: Final = await asyncio.wait_for(read_through.attempt("own-key-model"), timeout=5)
+        clock.advance(read_through._resync_window_seconds - 0.5)
+        own_key: Final = asyncio.ensure_future(read_through.attempt("own-key-model"))
+        await asyncio.wait_for(holder_lock.waited_on.wait(), timeout=10)
+        clock.advance(1.0)
+        own_key_found: Final = await asyncio.wait_for(own_key, timeout=5)
         still_waiting: Final = not waiting.done()
     finally:
         answer.set()
