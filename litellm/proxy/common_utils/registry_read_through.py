@@ -143,11 +143,12 @@ class RegistryReadThrough:
 
 
 class _ModelRegistryReadThrough(RegistryReadThrough):
-    """With a secret manager set, a model whose rows name stored credentials waits for their secrets outside the lock
-    every model read-through shares, holding a lock of its own, then is looked up again and installed under the shared
-    lock, also when another load installed it meanwhile with a credential still holding a reference those reads gave a
-    secret for. It spends a unit of the resync budget only when no other load installed it meanwhile. Other models
-    resync as RegistryReadThrough does, waiting on no secret."""
+    """With a secret manager set, a model whose rows name stored credentials holding a reference new to this worker, or
+    one that has never given a secret, waits for their secrets outside the lock every model read-through shares,
+    holding a lock of its own, then is looked up again and installed under the shared lock, also when another load
+    installed it meanwhile with a credential still holding a reference those reads gave a secret for. It spends a unit
+    of the resync budget only when no other load installed it meanwhile. Other models resync as RegistryReadThrough
+    does, waiting on no secret and installing the rows the first lookup found."""
 
     __slots__ = ("_model_locks",)
 
@@ -163,9 +164,9 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
                 settled: Final = self._needs_a_resync(key, spend=False)
                 if settled is not None:
                     return settled
-                credentials: Final = await _credentials_to_read_first(key)
+                rows, credentials = await _rows_and_credentials_to_read_first(key)
                 if not credentials:
-                    return await self._installed(key, None, spend=True)
+                    return await self._installed(key, None, spend=True, rows=rows)
             read_first: Final = await _read_first(key, credentials)
             async with self._lock:
                 loaded: Final = self._is_loaded(key)
@@ -173,13 +174,15 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
                     return True
                 return await self._installed(key, read_first, spend=not loaded)
 
-    async def _installed(self, key: str, read_first: "SecretsRead | None", *, spend: bool) -> bool:
-        """Under the shared lock: resyncs `key` inside loading_with(read_first), first spending a unit of the resync
-        budget when `spend`."""
+    async def _installed(
+        self, key: str, read_first: "SecretsRead | None", *, spend: bool, rows: "_ModelRows | None" = None
+    ) -> bool:
+        """Under the shared lock: resyncs `key` inside loading_with(read_first), installing `rows` when given instead of
+        looking the model up again, first spending a unit of the resync budget when `spend`."""
         if spend and not self._consume_resync_budget(key):
             return False
         async with _loading_with(read_first):
-            return await self._found(key, self._resync(key))
+            return await self._found(key, self._resync(key) if rows is None else _installed_rows(key, rows))
 
 
 class ThrottledTableReload:
@@ -250,7 +253,14 @@ async def _resync_model_deployments(model_name: str) -> bool:
         return False
     prisma_client: Final = proxy_server.prisma_client
     assert prisma_client is not None
-    rows: Final = await _find_rows_by_name_or_id(model_name, ModelRepository(prisma_client).table)
+    return await _installed_rows(
+        model_name, await _find_rows_by_name_or_id(model_name, ModelRepository(prisma_client).table)
+    )
+
+
+async def _installed_rows(model_name: str, rows: "_ModelRows") -> bool:
+    from litellm.proxy import proxy_server
+
     if not rows:
         return False
     async with proxy_server.DB_RECONCILE_LOCK:
@@ -260,25 +270,27 @@ async def _resync_model_deployments(model_name: str) -> bool:
     return outcome == "loaded" or _model_is_loaded(model_name)
 
 
-async def _credentials_to_read_first(model_name: str) -> "tuple[CredentialItem, ...]":
-    """The stored credentials a model's rows name, looked up once any running load has finished; empty without a secret
-    manager or when they cannot be looked up."""
+async def _rows_and_credentials_to_read_first(
+    model_name: str,
+) -> "tuple[_ModelRows | None, tuple[CredentialItem, ...]]":
+    """A model's rows, and the stored credentials they name that hold a reference to read or wait for; no rows and no
+    credentials without a secret manager or when they cannot be looked up."""
     from litellm.proxy import proxy_server
-    from litellm.proxy.common_utils.credential_hydration import stored_credentials
+    from litellm.proxy.common_utils.credential_hydration import has_a_read_to_wait_for, stored_credentials
     from litellm.repositories.model_repository import ModelRepository
 
     prisma_client: Final = proxy_server.prisma_client
     if litellm.secret_manager_client is None or prisma_client is None or not _db_backed_registries_enabled("models"):
-        return ()
+        return None, ()
     try:
-        async with proxy_server.DB_RECONCILE_LOCK:
-            rows: Final = await _find_rows_by_name_or_id(model_name, ModelRepository(prisma_client).table)
-            return await stored_credentials(prisma_client, _credential_names(rows)) or ()
+        rows: Final = await _find_rows_by_name_or_id(model_name, ModelRepository(prisma_client).table)
+        credentials: Final = await stored_credentials(prisma_client, _credential_names(rows)) or ()
     except Exception as e:  # noqa: BLE001  # the resync that follows looks the model up itself
         verbose_proxy_logger.warning(
             "registry read-through for %r could not look up its credentials: %s", model_name, e
         )
-        return ()
+        return None, ()
+    return rows, credentials if has_a_read_to_wait_for(credentials) else ()
 
 
 async def _read_first(model_name: str, credentials: "tuple[CredentialItem, ...]") -> "SecretsRead | None":

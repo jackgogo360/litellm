@@ -363,34 +363,43 @@ def misses_a_secret_read(credential_names: Collection[str], read: SecretsRead) -
     return any(read.get(reference) is not None for reference in _loaded_references(credential_names))
 
 
+def _to_read(credentials: Sequence[CredentialItem], *, running_too: bool) -> Mapping[str, str]:
+    """Under _PENDING_READS_LOCK: the references read_new_references reads or waits for, with the credential naming
+    each."""
+    loaded_by_name: Final = MappingProxyType(
+        {credential.credential_name: credential for credential in litellm.credential_list}
+    )
+    never_resolved: Final = MappingProxyType(
+        dict(_never_resolved_by_manager(credentials, loaded_by_name)) if running_too else {}
+    )
+    return MappingProxyType(
+        {
+            **{reference: name for reference, name in never_resolved.items() if reference in _PENDING_READS},
+            **{
+                reference: name
+                for reference, name in _new_names_by_reference(credentials, loaded_by_name)
+                if _read_from_a_manager(reference)
+            },
+        }
+    )
+
+
+def has_a_read_to_wait_for(credentials: Sequence[CredentialItem]) -> bool:
+    """Whether read_new_references(credentials, running_too=True) would read or wait for any reference."""
+    with _PENDING_READS_LOCK:
+        return bool(_to_read(credentials, running_too=True))
+
+
 async def read_new_references(credentials: Sequence[CredentialItem], *, running_too: bool = False) -> SecretsRead:
     """Reads the secret manager references the loaded credentials do not hold yet and waits for them as a load would,
     by reference, with None for a read that has not finished. With `running_too`, it also waits for a read already
     started of a reference a loaded credential holds that has never given a secret. Called before the lock a load
     runs under, and handed to the load through loading_with."""
-    loaded_by_name: Final = MappingProxyType(
-        {credential.credential_name: credential for credential in litellm.credential_list}
-    )
-    new_names: Final = MappingProxyType(
-        {
-            reference: name
-            for reference, name in _new_names_by_reference(credentials, loaded_by_name)
-            if _read_from_a_manager(reference)
-        }
-    )
-    never_resolved: Final = MappingProxyType(
-        dict(_never_resolved_by_manager(credentials, loaded_by_name)) if running_too else {}
-    )
     in_use: Final = frozenset(
         chain.from_iterable(_written_references(credential) for credential in litellm.credential_list)
     )
     with _PENDING_READS_LOCK:
-        to_read: Final = MappingProxyType(
-            {
-                **{reference: name for reference, name in never_resolved.items() if reference in _PENDING_READS},
-                **new_names,
-            }
-        )
+        to_read: Final = _to_read(credentials, running_too=running_too)
         _PENDING_READS.update(
             {
                 reference: _REFERENCE_READERS.submit(_referenced_secret, name, reference)

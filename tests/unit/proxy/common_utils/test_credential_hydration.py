@@ -662,6 +662,38 @@ def _openai_credential(credential_name: str, api_key: str) -> CredentialItem:
     return CredentialItem(credential_name=credential_name, credential_values={"api_key": api_key}, credential_info={})
 
 
+@pytest.mark.parametrize(
+    ("api_key", "loaded_secret", "read_running", "waits"),
+    [
+        ("sk-a-plain-value", None, False, False),
+        ("os.environ/HYDRATION_TEST_WAIT_FOR", None, False, True),
+        ("os.environ/HYDRATION_TEST_WAIT_FOR", "a secret this worker read", False, False),
+        ("os.environ/HYDRATION_TEST_WAIT_FOR", "", True, True),
+        ("os.environ/HYDRATION_TEST_WAIT_FOR", "", False, False),
+    ],
+    ids=[
+        "plain-value",
+        "reference-new-to-this-worker",
+        "reference-this-worker-resolved",
+        "never-resolved-reference-with-a-read-running",
+        "never-resolved-reference-with-no-read-running",
+    ],
+)
+def test_a_credential_has_a_read_to_wait_for_only_for_a_new_reference_or_a_running_read_of_a_never_resolved_one(
+    api_key: str, loaded_secret: str | None, read_running: bool, waits: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stored: Final = _openai_credential("wait-for-cred", api_key)
+    monkeypatch.setenv("HYDRATION_TEST_WAIT_FOR", loaded_secret or "")
+    monkeypatch.setattr(
+        litellm, "credential_list", [] if loaded_secret is None else list(resolved_credentials((stored,)))
+    )
+    if read_running:
+        monkeypatch.setitem(credential_hydration._PENDING_READS, "os.environ/HYDRATION_TEST_WAIT_FOR", Future())
+    _secret_manager_holding(monkeypatch)
+
+    assert credential_hydration.has_a_read_to_wait_for((stored,)) is waits
+
+
 @pytest.mark.asyncio
 async def test_a_load_keeps_a_loaded_credential_whose_new_secret_manager_reference_no_read_covers(
     monkeypatch: pytest.MonkeyPatch,

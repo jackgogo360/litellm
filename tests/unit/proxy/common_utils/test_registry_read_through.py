@@ -2150,7 +2150,56 @@ async def test_model_read_throughs_that_install_their_model_spend_the_resync_bud
 
 
 @pytest.mark.asyncio
-async def test_model_read_throughs_spend_no_resync_budget_while_a_load_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_read_through_for_an_unknown_model_answers_while_a_load_runs_and_looks_it_up_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.proxy.common_utils import registry_read_through
+
+    _model_read_through_rig(monkeypatch, {}, lambda reference: "the secret")
+    model_table: Final = proxy_server.prisma_client.db.litellm_proxymodeltable
+    find_models: Final = model_table.find_many
+    looked_up_by: Final[list[tuple[str, ...]]] = []
+
+    async def counted_find_models(where: "Mapping[str, str]") -> object:
+        looked_up_by.append(tuple(where))
+        return await find_models(where=where)
+
+    model_table.find_many = counted_find_models
+    read_through: Final = registry_read_through.model_registry_read_through
+    async with proxy_server.DB_RECONCILE_LOCK:
+        found: Final = await asyncio.wait_for(read_through.attempt("no-such-model"), timeout=1)
+
+    assert (found, looked_up_by) == (False, [("model_name",), ("model_id",)])
+
+
+@pytest.mark.asyncio
+async def test_a_model_on_a_credential_with_plain_values_spends_the_resync_budget_on_arrival(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_utils import registry_read_through
+
+    _model_read_through_rig(
+        monkeypatch,
+        {"plain-credential-model": ({"model": "openai/gpt-4o", "litellm_credential_name": "plain-cred"},)},
+        lambda reference: "the secret",
+        credentials={"plain-cred": "sk-a-plain-value"},
+    )
+    read_through: Final = registry_read_through.model_registry_read_through
+    monkeypatch.setattr(read_through, "_max_resyncs_per_window", 1)
+
+    found: Final = await asyncio.wait_for(
+        asyncio.gather(read_through.attempt("plain-credential-model"), read_through.attempt("no-such-model")),
+        timeout=10,
+    )
+
+    assert found == [True, False]
+
+
+@pytest.mark.asyncio
+async def test_model_read_throughs_spend_one_unit_of_resync_budget_while_a_load_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import litellm.proxy.proxy_server as proxy_server
     from litellm.proxy.common_utils import registry_read_through
 
@@ -2167,7 +2216,7 @@ async def test_model_read_throughs_spend_no_resync_budget_while_a_load_runs(monk
         spent_during_the_load: Final = read_through._window_resyncs
     found: Final = await asyncio.wait_for(asyncio.gather(*attempts), timeout=10)
 
-    assert (spent_during_the_load, found) == (0, [True] * 3)
+    assert (spent_during_the_load, found) == (1, [True] * 3)
 
 
 @pytest.mark.asyncio
