@@ -1,6 +1,5 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import timedelta
 from typing import TYPE_CHECKING, Final
 
 from fastapi import HTTPException
@@ -40,13 +39,10 @@ class GrantedKeyWriter:
     groups: tuple[str, ...]
 
     async def __call__(self, data: Mapping[str, object]) -> "prisma_models.LiteLLM_VerificationToken":
-        from prisma.errors import PrismaError, UniqueViolationError
-
-        from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+        from prisma.errors import UniqueViolationError
 
         try:
-            async with self.client.writer_db.tx(timeout=timedelta(seconds=15)) as tx:
-                await tx.execute_raw("SET LOCAL lock_timeout = '5s'")
+            async with self.client.writer_db.tx() as tx:
                 row: Final = await tx.litellm_objectpermissiontable.create(data=self.permission.record)
                 # Prisma ignores this JSON column. The permission and its key must commit together.
                 written: Final = await tx.execute_raw(
@@ -66,14 +62,6 @@ class GrantedKeyWriter:
                 return key
         except UniqueViolationError as exc:
             raise HTTPException(status_code=409, detail="A key with this value already exists.") from exc
-        except PrismaError as exc:
-            if (
-                PrismaDBExceptionHandler.is_lock_timeout_error(exc)
-                or PrismaDBExceptionHandler.is_deadlock_error(exc)
-                or PrismaDBExceptionHandler.postgres_sqlstate(exc) == "40001"
-            ):
-                raise HTTPException(status_code=409, detail="MCP grant write conflict. Retry key creation.") from exc
-            raise
 
 
 async def granted_key_writer(

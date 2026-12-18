@@ -202,6 +202,29 @@ def test_missing_group_rolls_back_the_entire_granted_key(tickets: tuple[Gateway,
     assert _row_counts(gateway) == before
 
 
+def test_transient_conflict_retries_the_entire_granted_key(tickets: tuple[Gateway, McpPeer, AuthorizationServer]) -> None:
+    gateway, _, _ = tickets
+    assert gateway.database_url is not None
+    write_rows(
+        "CREATE SEQUENCE grant_attempt; "
+        "CREATE FUNCTION fail_first_grant() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+        "IF nextval('grant_attempt') = 1 THEN RAISE serialization_failure; END IF; RETURN NEW; END; $$; "
+        'CREATE TRIGGER fail_first_grant BEFORE INSERT ON "LiteLLM_VerificationToken" '
+        "FOR EACH ROW EXECUTE FUNCTION fail_first_grant()",
+        (),
+        database_url=gateway.database_url,
+    )
+    try:
+        with gateway.scenario() as scenario:
+            key: Final = scenario.key(object_permission=_permission(_SERVER, "Reader"), soft_budget=12)
+            assert gateway.rows("SELECT last_value FROM grant_attempt", ()) == [{"last_value": 2}]
+            assert _saved_grant(gateway, key) == [{"mcp_auth_profiles": {_SERVER: "Reader"}, "soft_budget": 12}]
+    finally:
+        write_rows(
+            "DROP FUNCTION fail_first_grant() CASCADE; DROP SEQUENCE grant_attempt", (), database_url=gateway.database_url
+        )
+
+
 def test_skipped_grant_update_rolls_back_permission(tickets: tuple[Gateway, McpPeer, AuthorizationServer]) -> None:
     gateway, _, _ = tickets
     before: Final = _row_counts(gateway)
