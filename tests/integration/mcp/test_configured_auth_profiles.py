@@ -247,7 +247,9 @@ def test_missing_group_rolls_back_the_entire_granted_key(tickets: tuple[Gateway,
     assert _row_counts(gateway) == before
 
 
-def test_transient_conflict_retries_the_entire_granted_key(tickets: tuple[Gateway, McpPeer, AuthorizationServer]) -> None:
+def test_transient_conflict_retries_the_entire_granted_key(
+    tickets: tuple[Gateway, McpPeer, AuthorizationServer],
+) -> None:
     gateway, _, _ = tickets
     assert gateway.database_url is not None
     write_rows(
@@ -266,7 +268,9 @@ def test_transient_conflict_retries_the_entire_granted_key(tickets: tuple[Gatewa
             assert _saved_grant(gateway, key) == [{"mcp_auth_profiles": {_SERVER: "Reader"}, "soft_budget": 12}]
     finally:
         write_rows(
-            "DROP FUNCTION fail_first_grant() CASCADE; DROP SEQUENCE grant_attempt", (), database_url=gateway.database_url
+            "DROP FUNCTION fail_first_grant() CASCADE; DROP SEQUENCE grant_attempt",
+            (),
+            database_url=gateway.database_url,
         )
 
 
