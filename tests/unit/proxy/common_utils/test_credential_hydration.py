@@ -1,6 +1,6 @@
 import asyncio
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from itertools import chain, repeat
 from typing import Final
@@ -23,6 +23,12 @@ from litellm.constants import CREDENTIAL_REFERENCE_READERS
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.types.secret_managers.main import KeyManagementSettings
 from litellm.types.utils import CredentialItem
+
+
+@pytest.fixture(autouse=True)
+def _reads_a_test_started_end_before_the_next_test() -> Iterator[None]:
+    yield
+    _ = wait(tuple(read for read in credential_hydration._PENDING_READS.values() if not read.done()), timeout=10)
 
 
 @pytest.mark.asyncio
@@ -687,11 +693,15 @@ def test_a_credential_has_a_read_to_wait_for_only_for_a_new_reference_or_a_runni
     monkeypatch.setattr(
         litellm, "credential_list", [] if loaded_secret is None else list(resolved_credentials((stored,)))
     )
+    running_read: Final = Future()
     if read_running:
-        monkeypatch.setitem(credential_hydration._PENDING_READS, "os.environ/HYDRATION_TEST_WAIT_FOR", Future())
+        monkeypatch.setitem(credential_hydration._PENDING_READS, "os.environ/HYDRATION_TEST_WAIT_FOR", running_read)
     _secret_manager_holding(monkeypatch)
 
-    assert credential_hydration.has_a_read_to_wait_for((stored,)) is waits
+    has_a_read_to_wait_for: Final = credential_hydration.has_a_read_to_wait_for((stored,))
+    _ = running_read.cancel()
+
+    assert has_a_read_to_wait_for is waits
 
 
 @pytest.mark.asyncio
